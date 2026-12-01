@@ -1,6 +1,55 @@
+import { parseFragment } from 'parse5';
+
 export const SITE_NAME = process.env.SITE_NAME?.trim() || '飞书文档中心';
 export const DEFAULT_DESCRIPTION = '公开指南、使用说明与常见问题。';
 export const ICON_VERSION = '49e7fc5205f5';
+
+function escapeText(text) {
+  return text.replaceAll('&', '&amp;').replaceAll('<', '&lt;').replaceAll('>', '&gt;');
+}
+
+function markdownLabel(text) {
+  return text.replace(/[!-/:-@[-\x60{-~]/g, '\\$&').replace(/[\r\n]+/g, ' ');
+}
+
+export function homepageDirectory(navigation, homeNodeToken) {
+  let roots = navigation;
+  const [home] = navigation;
+  if (homeNodeToken && roots.length === 1 && home.link === `/articles/${homeNodeToken}.html` && home.items?.length) {
+    // A separately exported Wiki homepage wraps the categories in the export.
+    const { items, ...homeLink } = home;
+    roots = [homeLink, ...items];
+  }
+  const lines = ['## 文档目录', ''];
+  function link(item) {
+    const literal = item.text.includes('{{') ? '{v-pre}' : '';
+    return `[${markdownLabel(item.text)}](${item.link})${literal}`;
+  }
+  for (const root of roots) {
+    lines.push(`- ${link(root)}`);
+    for (const child of root.items || []) lines.push(`  - ${link(child)}`);
+  }
+  return lines.join('\n') + '\n';
+}
+
+export function homepageMarkdown(spaceName, content, spaceDescription = '') {
+  const heading = markdownLabel(spaceName);
+  const literal = spaceName.includes('{{') ? ' {v-pre}' : '';
+  const intro = spaceDescription ? `<p v-pre>${escapeText(spaceDescription).replace(/\r\n?|\n/g, '<br>')}</p>\n\n` : '';
+  return `---\ntitle: ${JSON.stringify(spaceName)}\ntitleTemplate: false\ndescription: ${DEFAULT_DESCRIPTION}\n---\n\n# ${heading}${literal}\n\n${intro}${content}`;
+}
+
+// Verify the rendered heading, including names containing HTML entities or markup characters.
+export function hasHomepageTitle(html, expected) {
+  const heading = /<h1\b[^>]*>([\s\S]*?)<\/h1>/i.exec(html);
+  if (!heading) return false;
+  function textOf(node) {
+    if (node.nodeName === '#text') return node.value;
+    if (node.attrs?.some(attr => attr.name === 'class' && attr.value.split(/\s+/).includes('header-anchor'))) return '';
+    return (node.childNodes || []).map(textOf).join('');
+  }
+  return textOf(parseFragment(heading[1])).trim() === expected.replace(/[\r\n]+/g, ' ');
+}
 
 export function createDescription(markdown, title) {
   const lines = [];
@@ -49,7 +98,8 @@ export function createDescription(markdown, title) {
 export function createShareHead(pageData, origin) {
   const route = pageData.relativePath.replace(/(^|\/)index\.md$/, '$1').replace(/\.md$/, '.html');
   const url = new URL('/' + route, origin).href;
-  const title = pageData.title && pageData.title !== SITE_NAME ? `${pageData.title} | ${SITE_NAME}` : SITE_NAME;
+  const title = pageData.relativePath === 'index.md' ? (pageData.title || SITE_NAME)
+    : pageData.title && pageData.title !== SITE_NAME ? `${pageData.title} | ${SITE_NAME}` : SITE_NAME;
   const description = pageData.description?.trim() || DEFAULT_DESCRIPTION;
   const properties = {
     'og:title': title,

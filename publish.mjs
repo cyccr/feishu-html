@@ -3,9 +3,10 @@ import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { startCache, activateRelease } from './sync-cache.cjs';
 import { normalizeExport } from './normalize-export.mjs';
 import { completeExport, resolvePublicationScope } from './feishu-source.mjs';
-import { SITE_NAME } from './template/.vitepress/share-metadata.mjs';
+import { SITE_NAME, homepageDirectory, homepageMarkdown, hasHomepageTitle } from './template/.vitepress/share-metadata.mjs';
 
 if (process.argv.includes('--preview')) {
   await import('./preview.mjs');
@@ -39,6 +40,7 @@ function run(program, args, options = {}) {
     // Forward only the adapter's counts. Other exporter messages can contain API responses.
     for (const line of (result.stderr || '').split(/\r?\n/)) {
       if (/^Feishu conversion: document=[A-Za-z0-9_-]+ type=[A-Za-z0-9]+ count=[1-9]\d*$/.test(line)) console.warn(line);
+      if (/^Feishu sync: documents read=\d+ reused=\d+; media read=\d+ reused=\d+$/.test(line)) console.log(line);
     }
   }
   if (result.status !== 0 || result.error) {
@@ -51,12 +53,17 @@ function run(program, args, options = {}) {
   return result.stdout;
 }
 
-function exportFeishu(outputDirectory, rootNodeToken) {
+function exportFeishu(outputDirectory, rootNodeToken, cache) {
   run(path.join(APP, 'node_modules', '.bin', 'feishu-pages'), [], {
     cwd: work,
     env: {
       ...process.env,
       OUTPUT_DIR: outputDirectory,
+      CACHE_DIR: path.join(outputDirectory, '.cache'),
+      TMPDIR: work, TMP: work, TEMP: work,
+      FEISHU_SYNC_CACHE_STAGE: cache.staging,
+      FEISHU_SYNC_CACHE_PREVIOUS: cache.previous || '',
+      FEISHU_SYNC_PREVIOUS_ASSETS: path.join(ROOT, 'current', 'assets'),
       BASE_URL: '/articles/',
       URL_STYLE: 'original',
       FEISHU_SHEET_MARKER: sheetMarker,
@@ -74,33 +81,40 @@ function filesBelow(directory) {
   }).sort();
 }
 
-function mdLabel(value) { return value.replace(/[\\[\]`*_<>]/g, '\\$&').replace(/[\r\n]+/g, ' '); }
-
 try {
   fs.mkdirSync(articles, { recursive: true });
   let docs = [];
   let navigation = [];
   let scope;
+  let transaction;
+  const force = process.argv.includes('--force-full') || process.env.FEISHU_FORCE_FULL === '1';
+  let homeTitle = SITE_NAME;
+  let homeDescription = '';
   {
     const required = ['FEISHU_APP_ID', 'FEISHU_APP_SECRET', 'FEISHU_SPACE_ID'];
     const missing = required.filter(key => !process.env[key]?.trim());
     if (missing.length) throw new Error(`Missing configuration: ${missing.join(', ')}`);
     scope = resolvePublicationScope(process.env);
+    transaction = startCache(APP, work, ROOT, scope, force);
     console.log('Exporting the configured Feishu knowledge base.');
-    exportFeishu(exported, scope.rootNodeToken);
+    exportFeishu(exported, scope.rootNodeToken, transaction.cache);
     if (scope.homeNodeToken) {
       const homeExport = path.join(work, 'home-export');
-      exportFeishu(homeExport, scope.homeNodeToken);
+      exportFeishu(homeExport, scope.homeNodeToken, transaction.cache);
       fs.cpSync(path.join(homeExport, 'docs'), path.join(exported, 'docs'), { recursive: true });
     }
-    const counts = await completeExport(exported, scope, { ...process.env, FEISHU_SHEET_MARKER: sheetMarker });
+    const counts = await completeExport(exported, scope, { ...process.env, FEISHU_SHEET_MARKER: sheetMarker }, transaction.cache);
+    homeTitle = counts.spaceName;
+    homeDescription = counts.spaceDescription;
     console.log(`Prepared ${counts.documents} documents, ${counts.spreadsheets} spreadsheets and ${counts.files} files (${counts.pdfs} PDFs).`);
     ({ pages: docs, navigation } = normalizeExport(exported, source));
     // This generated input is hashed alongside the articles, so a rename alone rebuilds the site.
     fs.writeFileSync(path.join(source, '.vitepress', 'space-name.json'), JSON.stringify(counts.spaceName));
   }
 
-  const hash = createHash('sha256').update(SITE.origin);
+  const content = homepageDirectory(navigation, scope.homeNodeToken);
+  const homepage = homepageMarkdown(homeTitle, content, homeDescription);
+  const hash = createHash('sha256').update(SITE.origin).update(homepage);
   for (const file of filesBelow(source)) {
     hash.update(path.relative(source, file)).update('\0').update(fs.readFileSync(file));
   }
@@ -111,21 +125,20 @@ try {
   hash.update(fs.readFileSync(path.join(APP, 'normalize-export.mjs')));
   hash.update(fs.readFileSync(path.join(APP, 'feishu-source.mjs')));
   hash.update(fs.readFileSync(path.join(APP, 'spreadsheet-styles.mjs')));
-  hash.update(fs.readFileSync(path.join(APP, 'spreadsheet-styles.mjs')));
   hash.update(fs.readFileSync(path.join(APP, 'feishu-code-preload.cjs')));
   hash.update(JSON.stringify({ scope, spaceId: process.env.FEISHU_SPACE_ID, siteName: SITE_NAME }));
   hash.update(JSON.stringify(navigation));
   const digest = hash.digest('hex');
-  const statePath = path.join(APP, '.state.json');
-  let state;
-  try { state = JSON.parse(fs.readFileSync(statePath, 'utf8')); } catch { /* first publish */ }
-  if (state?.digest === digest && fs.existsSync(path.join(ROOT, 'current', 'index.html'))) {
+  const state = transaction?.state;
+  const current = path.join(ROOT, 'current');
+  if (!force && state?.digest === digest && fs.existsSync(path.join(current, 'index.html')) &&
+      state.release === fs.realpathSync(current)) {
+    transaction.commit(digest, docs.length, state.release, false);
     console.log(`No content changes (${docs.length} documents).`);
   } else {
     fs.cpSync(path.join(APP, 'template'), source, { recursive: true });
     fs.writeFileSync(path.join(source, '.vitepress', 'sidebar.json'), JSON.stringify(navigation));
-    const intro = '## 文档目录\n\n' + docs.map(doc => `${'  '.repeat(doc.depth)}- [${mdLabel(doc.text)}](${doc.link})`).join('\n') + '\n';
-    fs.writeFileSync(path.join(source, 'index.md'), `---\ntitle: ${JSON.stringify(SITE_NAME)}\ndescription: 公开指南、使用说明与常见问题。\n---\n\n# ${mdLabel(SITE_NAME)}\n\n` + intro);
+    fs.writeFileSync(path.join(source, 'index.md'), homepage);
     const publicDir = path.join(source, 'public');
     fs.mkdirSync(publicDir, { recursive: true });
     fs.writeFileSync(path.join(publicDir, 'robots.txt'), `User-agent: *\nAllow: /\nSitemap: ${SITE.origin}/sitemap.xml\n`);
@@ -137,14 +150,11 @@ try {
       if (!fs.statSync(path.join(release, name)).isFile()) throw new Error(`Missing output: ${name}`);
     }
     const html = fs.readFileSync(path.join(release, 'index.html'), 'utf8');
-    if (!html.includes('<main')) throw new Error('Static HTML verification failed.');
+    if (!html.includes('<main') || !hasHomepageTitle(html, homeTitle)) throw new Error('Static homepage title verification failed.');
     for (const doc of docs) {
       if (!fs.statSync(path.join(release, doc.link)).isFile()) throw new Error('Missing article HTML.');
     }
-    const temporaryLink = path.join(ROOT, `.current-${process.pid}`);
-    fs.symlinkSync(release, temporaryLink, 'dir');
-    fs.renameSync(temporaryLink, path.join(ROOT, 'current'));
-    fs.writeFileSync(statePath, JSON.stringify({ digest, documents: docs.length, publishedAt: new Date().toISOString() }));
+    activateRelease(current, release, transaction, digest, docs.length);
     console.log(`Published ${SITE.origin}/ (${docs.length} documents).`);
     // Only remove older release directories inside the dedicated release root.
     const releases = fs.readdirSync(path.join(ROOT, 'releases')).filter(name => /^release-\d+$/.test(name)).sort().reverse();

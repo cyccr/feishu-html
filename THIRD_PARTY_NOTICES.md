@@ -1,6 +1,6 @@
 # 第三方软件声明
 
-本项目使用以下开源软件。安装版本由 `package-lock.json` 固定，依赖包在运行 `npm ci` 时安装。
+本项目使用以下开源软件。npm 依赖由 `package-lock.json` 固定，使用 `npm ci` 安装。PDF.js 官方兼容版发行包随源码提供，构建时校验 SHA-256，再将阅读器及许可证写入静态站点。
 
 | 软件 | 版本 | 权利声明及许可 |
 | --- | --- | --- |
@@ -10,6 +10,8 @@
 | [gray-matter](https://github.com/jonschlinkert/gray-matter) | 4.0.3 | Copyright (c) 2014-2018, Jon Schlinkert，MIT |
 | [parse5](https://github.com/inikulin/parse5) | 7.3.0 | Copyright (c) 2013-2019 Ivan Nikulin，MIT |
 | [ExcelJS](https://github.com/exceljs/exceljs) | 4.4.0 | Copyright (c) 2014-2019 Guyon Roche，MIT |
+| [Mozilla PDF.js](https://github.com/mozilla/pdf.js/releases/tag/v6.5.438) | 6.5.438 legacy 官方浏览器发行包 | Apache-2.0，第三方字体、CMap 和编解码器的声明随阅读器一起分发 |
+| [JSZip](https://github.com/Stuk/jszip) | 3.10.2 | 用于构建时解包，采用 MIT 许可 |
 
 `feishu-code-preload.cjs` 为 Feishu Pages 使用的渲染器提供适配。下方保留其上游许可。其他依赖及 VitePress 随附组件的许可和声明以各软件包内的文件为准。
 

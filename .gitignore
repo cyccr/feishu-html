@@ -3,6 +3,7 @@ node_modules/
 .env.*
 *.tar.gz
 *.zip
+!/template/.vitepress/vendor/pdfjs-6.5.438-legacy-dist.zip
 work/
 qa/
 .env

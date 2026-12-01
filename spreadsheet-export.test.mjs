@@ -53,7 +53,7 @@ test('a new spreadsheet publishes alongside existing documents and reads every g
     return { valueRange: { values } };
   });
   const counts = await completeExport(exported, { mode: 'space', rootNodeToken: '' }, environment);
-  assert.deepEqual(counts, { documents: 1, spreadsheets: 1, files: 0, pdfs: 0, spaceName: '测试库' });
+  assert.deepEqual(counts, { documents: 1, spreadsheets: 1, files: 0, pdfs: 0, spaceName: '测试库', spaceDescription: '' });
   const markdown = fs.readFileSync(path.join(exported, 'docs', 'spreadsheet.md'), 'utf8');
   assert.match(markdown, /title: 未命名表格/);
   assert.match(markdown, /<table v-pre>/);
@@ -124,7 +124,7 @@ function embeddedFixture(t, options = {}) {
 test('embedded worksheets publish at their original positions with rich text, escaping and repeated references', async t => {
   const { root, exported, document, requests, environment } = embeddedFixture(t);
   const counts = await completeExport(exported, { mode: 'space' }, environment);
-  assert.deepEqual(counts, { documents: 1, spreadsheets: 0, files: 0, pdfs: 0, spaceName: '测试库' });
+  assert.deepEqual(counts, { documents: 1, spreadsheets: 0, files: 0, pdfs: 0, spaceName: '测试库', spaceDescription: '' });
   const markdown = fs.readFileSync(document, 'utf8');
   assert.match(markdown, /\| 保留 \| 原内容 \|/);
   assert.match(markdown, /第一张表\n+<table v-pre>[\s\S]*蓝牙设备[\s\S]*第二张表\n+<table v-pre>/);

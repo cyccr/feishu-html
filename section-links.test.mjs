@@ -4,7 +4,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
-import { createMarkdownRenderer } from 'vitepress';
+import { createMarkdownRenderer, disposeMdItInstance } from 'vitepress';
 import { normalizeExport } from './normalize-export.mjs';
 import { installFeishuLinks } from './template/.vitepress/feishu-links.mjs';
 import { preserveCodeWhitespace } from './template/.vitepress/code-whitespace.mjs';
@@ -35,6 +35,7 @@ function page(id, blocks) {
 }
 
 test('exporter links reach the exact source heading; code and assets survive the same export', async t => {
+  t.after(disposeMdItInstance);
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'feishu-section-'));
   t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
   const docs = path.join(dir, 'docs');
@@ -101,6 +102,138 @@ test('exporter links reach the exact source heading; code and assets survive the
   assert.equal(mixed.querySelector('p a').getAttribute('href'), 'https://demo.feishu.cn/wiki/other#keep');
   assert.equal(mixed.querySelector('img').getAttribute('src'), '/assets/boardToken-board.png');
   assert.equal(mixed.querySelector('a[download]').getAttribute('href'), '/assets/readmeToken.md');
+});
+
+test('only PDFs explicitly set to preview get a local lazy reader and separate open and download links', async t => {
+  t.after(disposeMdItInstance);
+  const groups = [
+    ['inlinePdf', 2, '规格 [A&B] "{{芯片}}".PDF'],
+    ['textPdf', 0, '文本.pdf'], ['cardPdf', 1, '卡片.pdf'],
+    ['archive', 2, '固件.zip'], ['unknownMode', 99, '其他.pdf'],
+    ['wrongMime', 2, '说明.pdf'], ['missing', 2, '缺少.pdf'],
+  ];
+  const blocks = groups.flatMap(([token, mode, name]) => [
+    { block_id: 'v' + token, block_type: BlockType.View, view: { view_type: mode }, children: [token] },
+    { block_id: token, parent_id: 'v' + token, block_type: BlockType.File, file: { token, name } },
+  ]);
+  const plain = { block_id: 'plain', block_type: BlockType.File, file: { token: 'plain', name: '独立附件.pdf' } };
+  const renderer = new MarkdownRenderer({ document: { document_id: 'doc' }, blocks: [
+    { block_id: 'doc', block_type: BlockType.Page, page: run('手册'), children: [...groups.map(([t]) => 'v' + t), 'plain'] },
+    ...blocks, plain,
+  ] });
+  const markdown = renderer.parse();
+  for (const [token] of groups) assert.equal(renderer.fileTokens[token].type, 'file');
+  const assets = { inlinePdf: '/assets/inlinePdf.pdf', textPdf: '/assets/textPdf.pdf', cardPdf: '/assets/cardPdf.pdf',
+    archive: '/assets/archive.zip', unknownMode: '/assets/unknownMode.pdf', wrongMime: '/assets/wrongMime.bin', plain: '/assets/plain.pdf' };
+  const md = await createMarkdownRenderer(process.cwd(), { config(md) {
+    installFeishuLinks(md, { documents: {}, assets });
+  } }, '/');
+  const doc = new JSDOM(md.render(markdown, { cleanUrls: false })).window.document;
+  const readers = doc.querySelectorAll('iframe');
+  assert.equal(readers.length, 1);
+  assert.equal(readers[0].getAttribute('src'), null);
+  const readerUrl = readers[0].getAttribute('data-pdfjs-src');
+  const reader = new URL(readerUrl, 'https://docs.example.org');
+  assert.equal(reader.origin, 'https://docs.example.org');
+  assert.match(reader.pathname, /^\/pdfjs\/[^/]+\/web\/viewer\.html$/);
+  assert.equal(reader.searchParams.get('file'), assets.inlinePdf);
+  assert.equal(reader.hash, '#zoom=page-width');
+  assert.equal(readers[0].getAttribute('loading'), 'lazy');
+  assert.ok(readers[0].title.includes(groups[0][2]));
+  const caption = readers[0].closest('figure').querySelector('figcaption');
+  assert.equal(caption.querySelector('a[target="_blank"]').getAttribute('href'), readerUrl);
+  assert.match(caption.querySelector('a[target="_blank"]').rel, /noopener/);
+  assert.equal(caption.querySelector('a[download]').getAttribute('download'), groups[0][2]);
+  for (const url of Object.values(assets)) assert.ok(doc.querySelector(`a[download][href="${url}"]`), url);
+  assert.ok(doc.body.textContent.includes('缺少.pdf'));
+  assert.equal(doc.querySelector('[data-feishu-pdf-preview]'), null);
+  assert.equal(doc.querySelector('a[href="missing"]'), null);
+  const literal = '<div data-feishu-pdf-preview="inlinePdf">example.pdf</div>';
+  const nested = new JSDOM(md.render('<table><tr><td>' + literal + '</td></tr></table>')).window.document;
+  assert.equal(nested.querySelector('td iframe')?.getAttribute('data-pdfjs-src'), readerUrl);
+  const external = new JSDOM(md.render('<iframe src="https://example.org/embed"></iframe>')).window.document;
+  assert.equal(external.querySelector('iframe')?.getAttribute('src'), 'https://example.org/embed');
+  const code = new JSDOM(md.render('```html\n' + literal + '\n```')).window.document;
+  assert.equal(code.querySelector('iframe'), null);
+  assert.equal(code.querySelector('pre code').textContent, literal);
+});
+
+test('readers start near the viewport and pending frames are replaced on navigation', async t => {
+  const { observePdfPreviews } = await import('./template/.vitepress/theme/pdf-previews.mjs');
+  const dom = new JSDOM('<main><div class="vp-doc"><iframe data-pdfjs-src="/one"></iframe><iframe data-pdfjs-src="/two"></iframe></div></main><aside><iframe data-pdfjs-src="/other"></iframe></aside>');
+  const doc = dom.window.document;
+  const oldWindow = Object.getOwnPropertyDescriptor(globalThis, 'window');
+  const oldDocument = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: doc });
+  Object.defineProperty(globalThis, 'window', { configurable: true, value: dom.window });
+  t.after(() => {
+    for (const [key, value] of [['window', oldWindow], ['document', oldDocument]]) {
+      if (value) Object.defineProperty(globalThis, key, value);
+      else delete globalThis[key];
+    }
+    dom.window.close();
+  });
+  const observers = [];
+  dom.window.IntersectionObserver = class {
+    constructor(notify) { this.notify = notify; this.frames = new Set(); observers.push(this); }
+    observe(frame) { this.frames.add(frame); }
+    unobserve(frame) { this.frames.delete(frame); }
+    disconnect() { this.frames.clear(); }
+  };
+  const [first, second, unrelated] = doc.querySelectorAll('iframe');
+  observePdfPreviews();
+  const initial = observers[0];
+  assert.deepEqual([...initial.frames], [first, second]);
+  initial.notify([{ target: second, isIntersecting: false }, { target: first, isIntersecting: true }], initial);
+  assert.equal(first.getAttribute('src'), '/one');
+  assert.equal(second.getAttribute('src'), null);
+  observePdfPreviews();
+  assert.equal(initial.frames.size, 0);
+  assert.deepEqual([...observers[1].frames], [second]);
+  dom.window.IntersectionObserver = undefined;
+  observePdfPreviews();
+  assert.equal(second.getAttribute('src'), '/two');
+  assert.equal(unrelated.getAttribute('src'), null);
+});
+
+test('page outlines promote the title’s children and retain authored H1 groups and anchor IDs', async t => {
+  const { createServer } = await import('vite');
+  const vite = await createServer({
+    configFile: false, appType: 'custom', logLevel: 'error',
+    server: { middlewareMode: true, hmr: false, watch: null },
+    ssr: { noExternal: ['vitepress'] },
+  });
+  t.after(() => vite.close());
+  const { getHeaders } = await vite.ssrLoadModule('/template/.vitepress/outline.mjs');
+  const { document } = new JSDOM('<div class="VPDoc"><main><div class="vp-doc"><div></div></div></main></div></div>').window;
+  const descriptor = Object.getOwnPropertyDescriptor(globalThis, 'document');
+  Object.defineProperty(globalThis, 'document', { configurable: true, value: document });
+  t.after(() => {
+    if (descriptor) Object.defineProperty(globalThis, 'document', descriptor);
+    else delete globalThis.document;
+    document.defaultView.close();
+  });
+  const body = document.querySelector('.vp-doc > div');
+  const outline = { level: [1, 3] };
+  body.innerHTML = '<h1 id="page">示例</h1><h2 id="intro">简介</h2><h3 id="start">准备</h3>' +
+    '<h1 id="group">示例<span class="feishu-block-anchor" id="source1"></span></h1>' +
+    '<h2 id="debug">打印</h2><h3 id="chip">芯片</h3><h4 id="deep">详情</h4><h3 id=""></h3>';
+  const headers = getHeaders(outline);
+  assert.deepEqual(headers.map(h => h.link), ['#intro', '#group']);
+  assert.deepEqual(headers[0].children.map(h => h.link), ['#start']);
+  assert.equal(headers[1].title, '示例');
+  const debug = headers[1].children[0];
+  assert.equal(debug.link, '#debug');
+  assert.deepEqual(debug.children.map(h => h.link), ['#chip']);
+  assert.deepEqual(debug.children[0].children, []);
+  assert.ok(document.getElementById('page'));
+  assert.ok(document.getElementById('source1'));
+  body.firstElementChild.remove();
+  assert.deepEqual(getHeaders(outline).map(h => h.link), ['#intro', '#group']);
+  body.innerHTML = '<h1 id="authored">第一节<span class="feishu-block-anchor" id="block"></span></h1>';
+  assert.deepEqual(getHeaders(outline).map(h => h.link), ['#authored']);
+  body.innerHTML = '<h1 id="page">仅标题</h1>';
+  assert.deepEqual(getHeaders(outline), []);
 });
 
 test('clicking Copy keeps literal Shell, C/C++, Makefile and Markdown source', async t => {

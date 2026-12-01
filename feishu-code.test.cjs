@@ -64,7 +64,7 @@ function textRun(content, style = {}) {
 function page(blocks, children = blocks.map(block => block.block_id)) {
   const root = { block_id: 'sample', block_type: BlockType.Page, children, page: textRun('SDK') };
   const renderer = new MarkdownRenderer({ document: { document_id: 'sample' }, blocks: [root, ...blocks] });
-  return { markdown: renderer.parse(), meta: renderer.meta };
+  return { markdown: renderer.parse(), meta: renderer.meta, fileTokens: renderer.fileTokens };
 }
 
 function codeBlock(block_id, content, language = CodeLanguage.PlainText) {
@@ -92,6 +92,48 @@ function displayedNumbers(list) {
     return next++;
   });
 }
+
+test('heading children retain pasted attachments, paragraphs, nested headings and block anchors in order', async () => {
+  const files = [['ad', '杰理常用封装_AD.PcbDoc'], ['pads', '杰理常用封装_pads.pcb']];
+  const blocks = [
+    { block_id: 'section', block_type: BlockType.Heading2, heading2: textRun('常用元器件封装'),
+      children: ['ad-line', 'note', 'sub'] },
+    { block_id: 'note', parent_id: 'section', block_type: BlockType.Text, text: textRun('粘贴的说明文字') },
+    { block_id: 'sub', parent_id: 'section', block_type: BlockType.Heading3, heading3: textRun('封装文件'),
+      children: ['pads-line'] },
+    { block_id: 'after', block_type: BlockType.Heading2, heading2: textRun('外置FM方案参考设计') },
+  ];
+  for (const [id, name] of files) {
+    blocks.push({ block_id: id + '-line', parent_id: id === 'ad' ? 'section' : 'sub', block_type: BlockType.Text,
+      text: { elements: [{ inline_block: { block_id: id } }] }, children: [id] },
+    { block_id: id, parent_id: id + '-line', block_type: BlockType.File, file: { token: id, name } });
+  }
+  const { markdown, fileTokens } = page(blocks, ['section', 'after']);
+  const doc = await renderHtml(markdown);
+  assert.deepEqual(Object.keys(fileTokens), ['ad', 'pads']);
+  assert.deepEqual([...doc.querySelectorAll('a[download]')].map(a => [a.getAttribute('href'), a.download]), files);
+  const sequence = [...doc.querySelectorAll('h2, h3, p')].map(el => el.querySelector('.feishu-block-anchor')?.id || el.textContent);
+  assert.deepEqual(sequence, ['section', files[0][1], '粘贴的说明文字', 'sub', files[1][1], 'after']);
+  assert.equal(doc.querySelectorAll('#section, #sub, #after').length, 3);
+});
+
+test('nested heading content stays in its quote or list and keeps sibling numbering', async () => {
+  const blocks = [
+    { block_id: 'quote', block_type: BlockType.QuoteContainer, children: ['qh'] },
+    { block_id: 'qh', parent_id: 'quote', block_type: BlockType.Heading2, heading2: textRun('引用标题'), children: ['qa', 'qb'] },
+    { block_id: 'qa', parent_id: 'qh', block_type: BlockType.Text, text: textRun('引用说明一') },
+    { block_id: 'qb', parent_id: 'qh', block_type: BlockType.Text, text: textRun('引用说明二') },
+    ordered('outer', '1', ['lh']),
+    { block_id: 'lh', parent_id: 'outer', block_type: BlockType.Heading3, heading3: textRun('步骤详情'), children: ['one', 'two'] },
+    { ...ordered('one', '1'), parent_id: 'lh' }, { ...ordered('two', 'auto'), parent_id: 'lh' },
+    ordered('following', 'auto'),
+  ];
+  const doc = await renderHtml(page(blocks, ['quote', 'outer', 'following']).markdown);
+  assert.deepEqual([...doc.querySelectorAll('blockquote p')].map(el => el.textContent), ['引用说明一', '引用说明二']);
+  assert.ok(doc.querySelector('body > ol > li h3 #lh'));
+  assert.deepEqual(displayedNumbers(doc.querySelector('body > ol > li > ol')), [1, 2]);
+  assert.deepEqual([...doc.querySelectorAll('body > ol')].flatMap(displayedNumbers), [1, 2]);
+});
 
 test('Feishu auto numbering continues across explanations, code and bullet lists', async () => {
   const blocks = [

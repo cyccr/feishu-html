@@ -8,6 +8,7 @@ import { parseFragment } from 'parse5';
 import ExcelJS from 'exceljs';
 import { parseSpreadsheetStyles, renderStyledSpreadsheet } from './spreadsheet-styles.mjs';
 import { completeExport } from './feishu-source.mjs';
+import { SyncCache } from './sync-cache.cjs';
 
 async function workbookBytes(color = 'FF647E2F') {
   const workbook = new ExcelJS.Workbook();
@@ -215,7 +216,16 @@ async function exportFixture(t, options = {}) {
     requests.push({ url, request });
     if (url.pathname === '/open-apis/wiki/v2/spaces/space') return Response.json({ code: 0, data: { space: { name: '测试库' } } });
     if (url.pathname.endsWith('/tenant_access_token/internal')) return Response.json({ code: 0, tenant_access_token: 'token' });
-    if (url.pathname.endsWith('/nodes')) return Response.json({ code: 0, data: { items: [{ node_token: 'article', obj_type: 'docx', title: '测试' }] } });
+    if (url.pathname.endsWith('/nodes')) {
+      const items = [{ node_token: 'article', obj_type: 'docx', title: '测试' }];
+      if (options.standalone) items.push({ node_token: 'independent', obj_token: 'workbook', obj_type: 'sheet', title: '独立表' });
+      return Response.json({ code: 0, data: { items } });
+    }
+    if (url.pathname.endsWith('/metainfo')) {
+      const revision = options.revision;
+      if (options.changing) options.revision++;
+      return Response.json({ code: 0, data: { properties: { revision } } });
+    }
     if (url.pathname.endsWith('/sheets/query')) return Response.json({ code: 0, data: { sheets: [selectedSheet] } });
     if (url.pathname.endsWith('/export_tasks')) {
       assert.equal(request.method, 'POST');
@@ -227,7 +237,11 @@ async function exportFixture(t, options = {}) {
       return Response.json({ code: 0, data: { result: { job_status: options.failed ? 3 : 0, file_token: 'export-file' } } });
     }
     if (url.pathname.endsWith('/export-file/download')) return new Response(options.bytes, { headers: { 'Content-Type': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' } });
-    if (url.pathname.includes('/values/')) return Response.json({ code: 0, data: { valueRange: { values: selectedValues } } });
+    if (url.pathname.includes('/values/')) {
+      const values = options.formula && url.searchParams.get('valueRenderOption') === 'Formula'
+        ? [['=NOW()']] : selectedValues;
+      return Response.json({ code: 0, data: { valueRange: { values } } });
+    }
     throw new Error(`Unexpected API request: ${url.pathname}`);
   });
   return { root, file, original, requests, environment: { FEISHU_SPACE_ID: 'space', FEISHU_SHEET_STYLES: '1' } };
@@ -255,4 +269,44 @@ test('failed style exports abort the publication instead of silently dropping al
   const { root, environment } = await exportFixture(t, { failed: true });
   await assert.rejects(completeExport(root, { mode: 'space' }, environment), /style export failed/);
   assert.equal(fs.existsSync(path.join(root, 'docs.json')), false);
+});
+
+test('standalone and embedded references share a revision probe, cached tables and the XLSX download', async t => {
+  const options = { revision: 1, standalone: true };
+  const { root, file, original, requests, environment } = await exportFixture(t, options);
+  let previous;
+  async function sync() {
+    const cache = new SyncCache(fs.mkdtempSync(path.join(root, 'cache-')), previous);
+    fs.writeFileSync(file, original);
+    requests.length = 0;
+    await completeExport(root, { mode: 'space' }, environment, cache);
+    previous = cache.staging;
+    return fs.readFileSync(file, 'utf8');
+  }
+  const count = suffix => requests.filter(({ url }) => url.pathname.endsWith(suffix)).length;
+  const cold = await sync();
+  assert.equal(count('/export_tasks'), 1);
+  assert.equal(count('/metainfo'), 2); // Includes the consistency check on a cache miss.
+  assert.match(fs.readFileSync(path.join(root, 'docs/independent.md'), 'utf8'), /<th>行<\/th>/);
+  assert.doesNotMatch(cold, /<th>行<\/th>/);
+  assert.equal(await sync(), cold);
+  assert.equal(count('/metainfo'), 1);
+  assert.equal(count('/sheets/query') + count('/export_tasks'), 0);
+  assert.equal(requests.some(({ url }) => url.pathname.includes('/values/')), false);
+  options.revision++;
+  options.bytes = await workbookBytes('FF112233');
+  assert.match(await sync(), /background-color:#112233/);
+  options.revision++;
+  options.changing = true;
+  await assert.rejects(sync(), /changed during export/);
+  options.changing = false;
+  options.formula = true;
+  await sync();
+  await sync();
+  assert.equal(count('/export_tasks'), 1);
+  assert.ok(requests.some(({ url }) => url.searchParams.get('valueRenderOption') === 'FormattedValue'));
+  options.revision = undefined;
+  await sync();
+  await sync();
+  assert.equal(count('/export_tasks'), 1);
 });

@@ -2,6 +2,7 @@ const { createRequire } = require('node:module');
 
 // Patch the renderer instance used by the pinned feishu-pages exporter.
 const requireExporter = createRequire(require.resolve('feishu-pages'));
+require('./incremental-export.cjs').installFromEnvironment(requireExporter);
 // The CLI searches the entire Markdown string, including code. Resolve actual
 // links at build time when the complete Wiki tree and downloaded assets exist.
 requireExporter('./utils').replaceLinks = content => content;
@@ -35,15 +36,37 @@ MarkdownRenderer.prototype.parseTextBlock = function (block, textBlock) {
 
 MarkdownRenderer.prototype.parseBlock = function (block, indent) {
   if (block?.block_type !== BlockType.Code) {
-    const markdown = renderBlock.call(this, block, indent);
-    if (block && block.block_type >= BlockType.Heading1 && block.block_type <= BlockType.Heading6 &&
-        typeof block.block_id === 'string' && /^[A-Za-z0-9_-]+$/.test(block.block_id)) {
+    let markdown = renderBlock.call(this, block, indent);
+    if (!block || block.block_type < BlockType.Heading1 || block.block_type > BlockType.Heading9) return markdown;
+    if (block.block_type <= BlockType.Heading6 && typeof block.block_id === 'string' && /^[A-Za-z0-9_-]+$/.test(block.block_id)) {
       // Keep VitePress's title-based ID for existing bookmarks, alongside the
       // original block ID used by Feishu's "copy link to block" action.
-      return markdown.replace(/^[^\n]*/, line =>
+      markdown = markdown.replace(/^[^\n]*/, line =>
         line + `<span class="feishu-block-anchor" id="${block.block_id}" aria-hidden="true"></span>`);
     }
-    return markdown;
+    if (!block.children?.length) return markdown;
+
+    // A heading can own actual blocks. Render them at its Markdown indentation,
+    // with the same sibling lookahead and block boundaries used at page level.
+    const siblings = block.children;
+    const next = this.nextBlock;
+    const parts = [];
+    for (let i = 0; i < siblings.length; i++) {
+      this.nextBlock = this.blockMap[siblings[i + 1]];
+      const child = this.parseBlock(this.blockMap[siblings[i]], indent);
+      if (child) parts.push(child);
+    }
+    this.nextBlock = next;
+    this.currentBlock = block;
+    this.indent = indent;
+    if (!parts.length) return markdown;
+    let body = parts.join('\n');
+    if (this.blockMap[block.parent_id]?.block_type === BlockType.QuoteContainer) {
+      // The parent adds the first quote marker; each continuation needs one too.
+      body = '> ' + body.trimEnd().replace(/\n/g, '\n> ') + '\n';
+      return markdown.trimEnd() + '\n>\n' + body;
+    }
+    return markdown.replace(/\n?$/, '\n\n') + body + '\n';
   }
   this.indent = indent;
   this.currentBlock = block;
@@ -162,10 +185,15 @@ MarkdownRenderer.prototype.parseTextRun = function (buffer, run, literal = false
   buffer.write(label);
 };
 
-MarkdownRenderer.prototype.parseFile = function ({ file }) {
+MarkdownRenderer.prototype.parseFile = function ({ file, parent_id }) {
   if (!/^[A-Za-z0-9_-]+$/.test(file.token || '')) throw new Error('Invalid attachment identifier.');
   this.addFileToken('file', file.token);
   const name = inlineLiteral(file.name);
+  const parent = this.blockMap?.[parent_id];
+  if (/\.pdf$/i.test(file.name) && parent?.block_type === BlockType.View && parent.view?.view_type === 2) {
+    // Resolve the reader only once the downloaded file and its actual extension are known.
+    return `<div data-feishu-pdf-preview="${file.token}">${name}</div>\n\n`;
+  }
   return `<a href="${file.token}" download="${name}">${name}</a>\n`;
 };
 
@@ -259,6 +287,13 @@ MarkdownRenderer.prototype.parse = function () {
 
 // Keep each embedded worksheet's position until its cells are fetched by completeExport.
 MarkdownRenderer.prototype.parseUnsupport = function (block) {
+  // SubPageList (51) is not in the pinned exporter's BlockType enum.
+  if (block.block_type === 51 && block.sub_page_list) {
+    const token = block.sub_page_list.wiki_token || '';
+    if (!/^[A-Za-z0-9_-]*$/.test(token)) throw new Error('Invalid subpage list identifier.');
+    const marker = process.env.FEISHU_SHEET_MARKER || 'feishu-embedded-sheet';
+    return `<!-- ${marker}-subpages:${token} -->\n\n`;
+  }
   if (block.block_type === BlockType.Sheet) {
     const token = block.sheet?.token;
     if (typeof token !== 'string' || !/^[A-Za-z0-9_-]+_[A-Za-z0-9]+$/.test(token)) {

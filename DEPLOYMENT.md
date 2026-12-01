@@ -10,7 +10,7 @@
 sudo apt-get update
 sudo apt-get install -y git nginx poppler-utils util-linux
 id feishu-publisher >/dev/null 2>&1 || sudo useradd --system --home-dir /opt/feishu-publisher --shell /usr/sbin/nologin feishu-publisher
-sudo git clone --branch v1.2.0 https://github.com/cyccr/feishu-html.git /opt/feishu-publisher
+sudo git clone --branch v1.3.0 https://github.com/cyccr/feishu-html.git /opt/feishu-publisher
 cd /opt/feishu-publisher
 sudo npm ci
 sudo install -d -o feishu-publisher -g feishu-publisher /opt/feishu-publisher/work /var/www/feishu-docs
@@ -37,6 +37,8 @@ readlink -f /var/www/feishu-docs/current
 
 ## 配置 Nginx 和定时同步
 
+PDF.js 使用版本化的同站静态文件。已有站点升级时，将示例中 `/pdfjs/` 下的 `.mjs` MIME 规则一并更新，使主程序和 worker 以 JavaScript 类型发送。PDF 文件继续由 `/assets/` 提供。
+
 将 [Nginx 示例](deploy/nginx.conf) 中的 `docs.example.com` 替换为你的域名，并校对 `ssl_certificate` 和 `ssl_certificate_key`，确认证书已经存在。HTTP 段为证书续期保留了 ACME 验证路径。下面使用 Ubuntu 的 sites-enabled 布局。
 
 ```sh
@@ -60,4 +62,4 @@ previous=/var/www/feishu-docs/releases/release-REPLACE_ME
 test -f "$previous/index.html" && sudo ln -s "$previous" /var/www/feishu-docs/.current-rollback && sudo mv -Tf /var/www/feishu-docs/.current-rollback /var/www/feishu-docs/current
 ```
 
-排除问题后，清空 `.state.json` 中的旧摘要以强制重建，再手动同步并核对结果，最后启用定时器。程序升级或回退应同时核对源码版本和 `package-lock.json`，并重新执行 `npm ci`。每次成功发布后默认保留最近三份静态结果。
+排除问题后，可在服务环境文件中临时设置 `FEISHU_FORCE_FULL=1`，手动启动发布服务并核对结果，再移除此设置、启用定时器。强制同步会重新读取来源并构建全站。程序升级或回退应同时核对源码版本和 `package-lock.json`，并重新执行 `npm ci`。每次成功发布后默认保留最近三份静态结果。

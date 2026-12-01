@@ -5,7 +5,8 @@ import os from 'node:os';
 import path from 'node:path';
 import { createHash } from 'node:crypto';
 import matter from 'gray-matter';
-import { createDescription, createShareHead } from './template/.vitepress/share-metadata.mjs';
+import { createDescription, createShareHead, homepageDirectory, homepageMarkdown, hasHomepageTitle } from './template/.vitepress/share-metadata.mjs';
+import { JSDOM } from 'jsdom';
 import { normalizeExport } from './normalize-export.mjs';
 
 test('article summaries omit code, images, headings and generated child directories', () => {
@@ -20,6 +21,48 @@ test('long summaries end at a Unicode character boundary', () => {
   const summary = createDescription('😀'.repeat(130), '标题');
   assert.equal([...summary].length, 121);
   assert.equal(summary, '😀'.repeat(120) + '…');
+});
+
+test('a space rename updates the homepage heading, page and share titles while preserving the directory', async () => {
+  const { createMarkdownRenderer } = await import('vitepress');
+  const md = await createMarkdownRenderer(process.cwd(), {}, '/');
+  const intro = '## 文档目录\n\n- [指南](/articles/guide.html)\n';
+  for (const name of ['旧知识库', '研发 & <SDK> [手册] **原文** {{ name }}']) {
+    const parsed = matter(homepageMarkdown(name, intro), {});
+    assert.equal(parsed.data.title, name);
+    assert.equal(parsed.data.titleTemplate, false);
+    const rendered = md.render(parsed.content, { cleanUrls: false });
+    assert.ok(hasHomepageTitle(rendered, name));
+    assert.ok(!hasHomepageTitle(rendered, '其他库'));
+    assert.doesNotMatch(rendered, /<sdk>|<strong>/i);
+    assert.match(rendered, /href="\/articles\/guide\.html"/);
+    const head = createShareHead({ relativePath: 'index.md', title: name }, 'https://example.org');
+    assert.equal(head.find(tag => tag[1].property === 'og:title')[1].content, name);
+  }
+});
+
+test('homepage shows the Wiki introduction as plain text and the first two visible directory levels', async () => {
+  const { createMarkdownRenderer } = await import('vitepress');
+  const md = await createMarkdownRenderer(process.cwd(), {}, '/');
+  const guide = { text: '开发板介绍', link: '/articles/guide.html' };
+  const model = { text: 'AC695N', link: '/articles/model.html', items: [guide] };
+  const category = { text: '音频蓝牙', link: '/articles/category.html', items: [model] };
+  const home = { text: '导航页', link: '/articles/home.html', items: [category] };
+  const description = '**SDK** & <em>指南</em>\n{{ example }}';
+  function render(roots, homeToken, intro) {
+    const page = homepageMarkdown('知识库', homepageDirectory(roots, homeToken), intro);
+    return new JSDOM(md.render(matter(page).content, { cleanUrls: false })).window.document;
+  }
+  const d = render([home], 'home', description);
+  assert.equal(d.querySelector('h1 + p').innerHTML, '**SDK** &amp; &lt;em&gt;指南&lt;/em&gt;<br>{{ example }}');
+  assert.deepEqual([...d.querySelectorAll('body > ul > li > a')].map(a => a.textContent), ['导航页', '音频蓝牙']);
+  assert.equal(d.querySelector('ul ul a').getAttribute('href'), model.link);
+  assert.equal(d.querySelector('ul ul ul'), null);
+  const subtree = render([category], undefined, '');
+  assert.equal(subtree.querySelector('h1 + h2')?.textContent.includes('文档目录'), true);
+  assert.deepEqual([...subtree.querySelectorAll('li > a')].map(a => a.textContent), ['音频蓝牙', 'AC695N']);
+  assert.equal(render([category, model], undefined, '').querySelectorAll('body > ul > li').length, 2);
+  assert.equal(home.items[0].items[0].items[0], guide);
 });
 
 test('share metadata uses each article title, canonical HTML URL and absolute PNG URL', () => {

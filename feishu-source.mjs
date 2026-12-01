@@ -22,6 +22,20 @@ export function resolvePublicationScope(environment) {
 function markdownLabel(text) { return String(text).replace(/[\\[\]`*_<>]/g, '\\$&').replace(/[\r\n]+/g, ' '); }
 function html(text) { return String(text).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c]); }
 
+function nodeTitle(node) {
+  return node.title?.trim() || (node.obj_type === 'sheet' ? '未命名表格' : '未命名文档');
+}
+
+function subpageTable(children) {
+  if (!children?.length) return '<p>暂无可显示的子页面。</p>';
+  const rows = children.map(child => {
+    const label = html(nodeTitle(child).replace(/[\r\n]+/g, ' '));
+    return `<tr><td><a href="/articles/${encodeURIComponent(child.node_token)}.html">${label}</a></td></tr>`;
+  });
+  return '<table class="feishu-subpages" aria-label="子页面列表" v-pre><thead><tr>' +
+    '<th scope="col">名称</th></tr></thead><tbody>' + rows.join('') + '</tbody></table>';
+}
+
 function tool(program, args) {
   const result = spawnSync(program, args, { encoding: 'utf8', timeout: 120000, maxBuffer: 64 * 1024 * 1024 });
   if (result.status !== 0) throw new Error(`${program} failed while processing a published attachment.`);
@@ -51,7 +65,15 @@ function cellText(value) {
   return String(value);
 }
 
-async function spreadsheetTable(spreadsheetToken, sheet, api, includeCoordinates = true, styles = null) {
+function literalSheetCell(cell) {
+  if (Array.isArray(cell)) return cell.every(literalSheetCell) && !cellText(cell).trimStart().startsWith('=');
+  if (cell && typeof cell === 'object') {
+    return cell.type === 'text' && typeof cell.text === 'string' && literalSheetCell(cell.text);
+  }
+  return typeof cell !== 'string' || !cell.trimStart().startsWith('=');
+}
+
+async function readSpreadsheetCells(spreadsheetToken, sheet, api, probeFormulas) {
   const { row_count: rowCount, column_count: columnCount } = sheet.grid_properties || {};
   if (!/^[A-Za-z0-9_-]+$/.test(sheet.sheet_id) ||
       !Number.isInteger(rowCount) || rowCount < 0 || !Number.isInteger(columnCount) || columnCount < 0) {
@@ -59,6 +81,7 @@ async function spreadsheetTable(spreadsheetToken, sheet, api, includeCoordinates
   }
   const rows = [];
   let width = 0;
+  let cacheable = true;
   // Read the entire grid in bounded requests, including columns beyond Z.
   const batchRows = Math.max(1, Math.floor(5000 / Math.max(1, Math.min(columnCount, 100))));
   for (let startRow = 1; startRow <= rowCount; startRow += batchRows) {
@@ -70,6 +93,16 @@ async function spreadsheetTable(spreadsheetToken, sheet, api, includeCoordinates
         valueRenderOption: 'FormattedValue', dateTimeRenderOption: 'FormattedString',
       });
       if (!Array.isArray(data.valueRange?.values)) throw new Error('Missing spreadsheet cell values.');
+      if (probeFormulas && cacheable) {
+        try {
+          const raw = await api(`sheets/v2/spreadsheets/${spreadsheetToken}/values/${encodeURIComponent(range)}`, {
+            valueRenderOption: 'Formula',
+          });
+          // Formula results can change without someone editing this workbook.
+          cacheable = Array.isArray(raw.valueRange?.values) && raw.valueRange.values.every(row =>
+            row == null || (Array.isArray(row) && row.every(literalSheetCell)));
+        } catch { cacheable = false; }
+      }
       for (const [rowOffset, cells] of data.valueRange.values.entries()) {
         for (const [columnOffset, value] of (cells || []).entries()) {
           const text = cellText(value);
@@ -83,6 +116,10 @@ async function spreadsheetTable(spreadsheetToken, sheet, api, includeCoordinates
       }
     }
   }
+  return { rows, width, cacheable };
+}
+
+function spreadsheetTable({ rows, width }, sheet, includeCoordinates, styles) {
   if (!rows.length) return '此工作表暂无内容。';
   if (styles) return renderStyledSpreadsheet(rows, width, sheet, styles, includeCoordinates);
   const headings = Array.from({ length: width }, (_, column) => `<th scope="col">${columnLabel(column + 1)}</th>`).join('');
@@ -96,18 +133,7 @@ async function spreadsheetTable(spreadsheetToken, sheet, api, includeCoordinates
   return `<table v-pre>\n${header}<tbody>\n${body}\n</tbody>\n</table>`;
 }
 
-async function spreadsheetMarkdown(node, title, api, styles) {
-  const metadata = await api(`sheets/v3/spreadsheets/${node.obj_token}/sheets/query`);
-  if (!Array.isArray(metadata.sheets)) throw new Error('Missing spreadsheet worksheets.');
-  const sections = [`# ${markdownLabel(title)}`];
-  for (const sheet of metadata.sheets.sort((a, b) => a.index - b.index)) {
-    sections.push(`## ${markdownLabel(sheet.title || '未命名工作表')}`);
-    sections.push(await spreadsheetTable(node.obj_token, sheet, api, true, styles));
-  }
-  return sections.join('\n\n') + '\n';
-}
-
-export async function completeExport(exportDirectory, scope, environment = process.env) {
+export async function completeExport(exportDirectory, scope, environment = process.env, cache) {
   const base = environment.FEISHU_ENDPOINT || 'https://open.feishu.cn';
   const space = environment.FEISHU_SPACE_ID;
   const authResponse = await fetch(`${base}/open-apis/auth/v3/tenant_access_token/internal`, {
@@ -183,12 +209,70 @@ export async function completeExport(exportDirectory, scope, environment = proce
     const result = [];
     do {
       const data = await api(`wiki/v2/spaces/${space}/nodes`, { parent_node_token: parent, page_size: 50, page_token: page });
-      result.push(...data.items || []);
+      if (!Array.isArray(data.items) || (data.has_more && (!data.page_token || data.page_token === page))) {
+        throw new Error('Incomplete Feishu Wiki directory listing.');
+      }
+      result.push(...data.items);
       page = data.has_more ? data.page_token : '';
     } while (page);
     return result;
   }
-  const embeddedSheetMetadata = new Map();
+  const workbooks = new Map();
+  let tablesRead = 0;
+  let tablesReused = 0;
+  async function sheetRevision(token) {
+    const meta = await api(`sheets/v2/spreadsheets/${token}/metainfo`);
+    const revision = meta?.properties?.revision;
+    return Number.isSafeInteger(revision) && revision > 0 ? revision : null;
+  }
+  async function workbook(token) {
+    if (workbooks.has(token)) return workbooks.get(token);
+    let revision;
+    if (cache) {
+      try { revision = await sheetRevision(token); }
+      catch { /* Keep the full export path for apps without access to revision metadata. */ }
+    }
+    const key = ['worksheets', token, revision];
+    let sheets = revision && cache.get(key);
+    const fresh = !Array.isArray(sheets);
+    if (fresh) {
+      ({ sheets } = await api(`sheets/v3/spreadsheets/${token}/sheets/query`));
+      if (!Array.isArray(sheets)) throw new Error('Missing spreadsheet worksheets.');
+      if (revision) cache.put(key, sheets);
+    }
+    const book = { token, revision, sheets, fresh, tables: new Map() };
+    workbooks.set(token, book);
+    return book;
+  }
+  async function worksheetTable(book, sheet, coordinates) {
+    const { token, revision } = book;
+    const local = book.tables.get(sheet.sheet_id);
+    if (local) return coordinates ? local.standalone : local.embedded;
+    const key = ['worksheet-tables', token, revision, sheet.sheet_id];
+    let tables = revision ? cache.get(key) : undefined;
+    if (tables) tablesReused++;
+    else {
+      tablesRead++;
+      const dynamic = tables === false;
+      const styles = await spreadsheetStyles(token);
+      const cells = await readSpreadsheetCells(token, sheet, api, Boolean(revision) && !dynamic);
+      tables = { standalone: spreadsheetTable(cells, sheet, true, styles),
+        embedded: spreadsheetTable(cells, sheet, false, styles) };
+      if (revision) {
+        let cacheable = !dynamic && cells.cacheable;
+        if (styles) {
+          const worksheet = styles.workbook.getWorksheet(sheet.title);
+          worksheet?.eachRow(row => row.eachCell(cell => {
+            if (cell.type === 6) cacheable = false; // ExcelJS Formula, including shared formulas.
+          }));
+        }
+        cache.put(key, cacheable ? tables : false);
+        book.fresh = true;
+      }
+    }
+    book.tables.set(sheet.sheet_id, tables);
+    return coordinates ? tables.standalone : tables.embedded;
+  }
   const embeddedSheetTables = new Map();
   const sheetMarker = environment.FEISHU_SHEET_MARKER || 'feishu-embedded-sheet';
   if (!/^[a-zA-Z0-9-]+$/.test(sheetMarker)) throw new Error('Invalid embedded sheet marker.');
@@ -199,15 +283,10 @@ export async function completeExport(exportDirectory, scope, environment = proce
       if (!identifier) throw new Error('Invalid embedded spreadsheet identifier.');
       const [, spreadsheetToken, sheetId] = identifier;
       if (!embeddedSheetTables.has(token)) {
-        if (!embeddedSheetMetadata.has(spreadsheetToken)) {
-          const metadata = await api(`sheets/v3/spreadsheets/${spreadsheetToken}/sheets/query`);
-          if (!Array.isArray(metadata.sheets)) throw new Error('Missing spreadsheet worksheets.');
-          embeddedSheetMetadata.set(spreadsheetToken, metadata.sheets);
-        }
-        const sheet = embeddedSheetMetadata.get(spreadsheetToken).find(item => item.sheet_id === sheetId);
+        const book = await workbook(spreadsheetToken);
+        const sheet = book.sheets.find(item => item.sheet_id === sheetId);
         if (!sheet) throw new Error('Embedded spreadsheet worksheet was not found.');
-        const styles = await spreadsheetStyles(spreadsheetToken);
-        const table = await spreadsheetTable(spreadsheetToken, sheet, api, false, styles);
+        const table = await worksheetTable(book, sheet, false);
         // One HTML line preserves quote/list prefixes added by the document renderer.
         embeddedSheetTables.set(token, table.replaceAll('\n', ''));
       }
@@ -230,11 +309,11 @@ export async function completeExport(exportDirectory, scope, environment = proce
     if (node.space_id !== space) throw new Error('Selected node belongs to a different knowledge base.');
     roots = [node];
   }
-  const listedTokens = new Set();
+  const subpages = new Map();
   async function expand(nodes) {
     for (const node of nodes) {
-      listedTokens.add(node.node_token);
       node.children = node.has_child ? await expand(await children(node.node_token)) : [];
+      subpages.set(node.node_token, node.children);
     }
     return nodes;
   }
@@ -243,7 +322,10 @@ export async function completeExport(exportDirectory, scope, environment = proce
     const { node: home } = await api('wiki/v2/spaces/get_node', { token: scope.homeNodeToken });
     if (home.space_id !== space) throw new Error('Knowledge base homepage belongs to a different knowledge base.');
     // Feishu can return the space homepage separately from its directory tree.
-    if (!listedTokens.has(home.node_token)) roots = [{ ...home, children: roots }];
+    if (!subpages.has(home.node_token)) {
+      subpages.set(home.node_token, roots);
+      roots = [{ ...home, children: roots }];
+    }
   }
 
   const docsDirectory = path.join(exportDirectory, 'docs');
@@ -257,21 +339,33 @@ export async function completeExport(exportDirectory, scope, environment = proce
     const result = [];
     for (const node of nodes) {
       if (!/^[A-Za-z0-9_-]+$/.test(node.node_token)) throw new Error('Invalid wiki node identifier.');
-      const title = node.title?.trim() || (node.obj_type === 'sheet' ? '未命名表格' : '未命名文档');
+      const title = nodeTitle(node);
       const filename = `${node.node_token}.md`;
       const destination = path.join(docsDirectory, filename);
       let parsed;
+      const shown = new Set();
       if (['doc', 'docx'].includes(node.obj_type)) {
         if (!fs.existsSync(destination)) throw new Error(`Missing document output: ${node.node_token}`);
         // Each export must resolve fresh worksheet values, including identical document bodies.
         parsed = matter(fs.readFileSync(destination, 'utf8'), {});
         parsed.data.title ||= title;
         parsed.content = await completeEmbeddedSheets(parsed.content);
+        parsed.content = parsed.content.replace(new RegExp(`<!-- ${sheetMarker}-subpages:([A-Za-z0-9_-]*) -->`, 'g'), (_, ref) => {
+          const target = ref || node.node_token;
+          if (shown.has(target)) return '';
+          shown.add(target);
+          return subpageTable(subpages.get(target));
+        });
         documents++;
       } else if (node.obj_type === 'sheet') {
         if (!/^[A-Za-z0-9_-]+$/.test(node.obj_token)) throw new Error('Invalid spreadsheet identifier.');
+        const book = await workbook(node.obj_token);
+        const sections = [`# ${markdownLabel(title)}`];
+        for (const sheet of [...book.sheets].sort((a, b) => a.index - b.index)) {
+          sections.push(`## ${markdownLabel(sheet.title || '未命名工作表')}`, await worksheetTable(book, sheet, true));
+        }
         parsed = {
-          content: await spreadsheetMarkdown(node, title, api, await spreadsheetStyles(node.obj_token)),
+          content: sections.join('\n\n') + '\n',
           data: { title, description: `${title}，电子表格内容。` },
         };
         spreadsheets++;
@@ -303,7 +397,7 @@ export async function completeExport(exportDirectory, scope, environment = proce
         files++;
       } else throw new Error(`Unsupported knowledge node type: ${node.obj_type}`);
       const childNodes = await materialize(node.children);
-      if (childNodes.length) {
+      if (environment.FEISHU_AUTO_CHILD_LINKS === '1' && childNodes.length && !shown.has(node.node_token)) {
         parsed.content += '\n\n## 下级文档\n\n' + childNodes.map(child => `- [${markdownLabel(child.title)}](/articles/${child.node_token}.html)`).join('\n') + '\n';
       }
       fs.writeFileSync(destination, matter.stringify(parsed.content, parsed.data));
@@ -312,6 +406,16 @@ export async function completeExport(exportDirectory, scope, environment = proce
     return result;
   }
   const complete = await materialize(roots);
+  for (const book of workbooks.values()) {
+    if (book.revision && book.fresh && await sheetRevision(book.token) !== book.revision) {
+      throw new Error('Spreadsheet changed during export. Retry to publish a consistent revision.');
+    }
+  }
+  if (cache) console.log(`Sheet sync: workbooks=${workbooks.size}, worksheets read=${tablesRead} reused=${tablesReused}`);
   fs.writeFileSync(path.join(exportDirectory, 'docs.json'), JSON.stringify(complete, null, 2));
-  return { documents, spreadsheets, files, pdfs, spaceName: spaceName.trim() };
+  const spaceDescription = metadata.space.description;
+  return {
+    documents, spreadsheets, files, pdfs, spaceName: spaceName.trim(),
+    spaceDescription: typeof spaceDescription === 'string' ? spaceDescription.trim() : '',
+  };
 }

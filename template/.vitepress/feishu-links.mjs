@@ -1,4 +1,5 @@
 import { parseFragment } from 'parse5';
+import { pdfJsUrl } from './pdfjs-viewer.mjs';
 
 // Resolve only published Wiki or document identities. Leave external URLs,
 // unpublished documents, and already-local paths to the normal renderer.
@@ -16,13 +17,36 @@ function localDestination(url, attr, documents, assets) {
   return path ? path + parsed.search + parsed.hash : url;
 }
 
+function escapeHtml(value) {
+  return value.replace(/[&"<>]/g, char => ({ '&': '&amp;', '"': '&quot;', '<': '&lt;', '>': '&gt;' })[char]);
+}
+
+function pdfPreview(filename, asset) {
+  const name = escapeHtml(filename);
+  if (!asset || !/^\/assets\/[^/?#]+$/.test(asset)) return `<div v-pre>${name}（附件暂不可用）</div>`;
+  const url = escapeHtml(asset);
+  const download = `<a href="${url}" download="${name}">`;
+  if (!/\.pdf$/i.test(asset)) return `<div v-pre>${download}${name}</a></div>`;
+  const reader = escapeHtml(pdfJsUrl(asset));
+  return `<figure class="feishu-pdf-preview" v-pre>` +
+    `<iframe loading="lazy" data-pdfjs-src="${reader}" title="PDF 预览：${name}"></iframe>` +
+    `<figcaption><span>${name}</span><a href="${reader}" target="_blank" rel="noopener">新窗口打开</a>` +
+    `${download}下载原件</a></figcaption></figure>`;
+}
+
 // Native tables, boards and callouts can already be HTML when they reach
 // VitePress. Change attribute source ranges only; preserve all other bytes.
-function rewriteHtml(html, resolve) {
-  if (!/<(?:a|img)\s/i.test(html)) return html;
+function rewriteHtml(html, resolve, assets) {
+  if (!/<(?:a|img)\s|<div\s+data-feishu-pdf-preview=/i.test(html)) return html;
   const changes = [];
   function visit(node) {
     if (['pre', 'code', 'script', 'style'].includes(node.tagName)) return;
+    const preview = node.tagName === 'div' && node.attrs.find(attr => attr.name === 'data-feishu-pdf-preview');
+    if (preview && node.sourceCodeLocation?.endTag && node.childNodes.length === 1 && node.childNodes[0].nodeName === '#text') {
+      const { startOffset, endOffset } = node.sourceCodeLocation;
+      changes.push({ startOffset, endOffset, text: pdfPreview(node.childNodes[0].value, assets.get(preview.value)) });
+      return;
+    }
     const name = node.tagName === 'a' ? 'href' : node.tagName === 'img' ? 'src' : null;
     const attr = name && node.attrs.find(attr => attr.name === name);
     const location = attr && node.sourceCodeLocation?.attrs?.[name];
@@ -30,7 +54,7 @@ function rewriteHtml(html, resolve) {
       const url = resolve(attr.value, name);
       if (url !== attr.value) {
         const { startOffset, endOffset } = location;
-        const escaped = url.replaceAll('&', '&amp;').replaceAll('"', '&quot;').replaceAll('<', '&lt;');
+        const escaped = escapeHtml(url);
         changes.push({ startOffset, endOffset, text: name + '="' + escaped + '"' });
       }
     }
@@ -76,7 +100,7 @@ export function installFeishuLinks(md, index) {
         const src = token.attrGet('src');
         if (src) token.attrSet('src', resolve(src, 'src'));
       } else if (token.type === 'html_inline' || token.type === 'html_block') {
-        token.content = rewriteHtml(token.content, resolve);
+        token.content = rewriteHtml(token.content, resolve, assets);
       }
       token.children?.forEach(visit);
     }
